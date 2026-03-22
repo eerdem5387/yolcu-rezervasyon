@@ -1,0 +1,242 @@
+// ─── Prisma Schema ─────────────────────────────────────────────────────────────
+// Yolcu Rezervasyon SaaS — PostgreSQL
+// ──────────────────────────────────────────────────────────────────────────────
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Enums ────────────────────────────────────────────────────────────────────
+
+enum UserRole {
+  PASSENGER
+  DRIVER
+  ADMIN
+}
+
+enum VehicleType {
+  SPRINTER_15
+  BUS_40
+}
+
+enum ReservationStatus {
+  PENDING
+  ONBOARD
+  MISSED
+  COMPLETED
+  CANCELLED
+}
+
+enum TripStatus {
+  SCHEDULED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+// ─── User ─────────────────────────────────────────────────────────────────────
+
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique
+  phone        String   @unique
+  /// Şoför davet akışında kurulum tamamlanana kadar null olabilir; giriş yapılamaz.
+  passwordHash String?
+  role         UserRole @default(PASSENGER)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // Relations
+  reservations Reservation[]
+  driverTrips  Trip[]        @relation("TripDriver")
+  driverInvites DriverInvite[]
+  driverUnavailability OperationalUnavailability[] @relation("DriverUnavailability")
+
+  @@map("users")
+}
+
+/// E-posta ile gönderilen şoför daveti. Ham token veritabanında tutulmaz (yalnızca SHA-256 hash).
+model DriverInvite {
+  id        String    @id @default(cuid())
+  tokenHash String    @unique
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+  @@map("driver_invites")
+}
+
+// ─── Route ────────────────────────────────────────────────────────────────────
+
+model Route {
+  id                 String   @id @default(cuid())
+  startCity          String
+  endCity            String
+  distanceKm         Float
+  estimatedMinutes   Int
+  isActive           Boolean  @default(true)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  // Relations
+  stops  Stop[]
+  trips  Trip[]
+
+  @@unique([startCity, endCity])
+  @@map("routes")
+}
+
+// ─── Stop (Biniş Noktası) ────────────────────────────────────────────────────
+
+model Stop {
+  id        String  @id @default(cuid())
+  name      String
+  latitude  Float
+  longitude Float
+  order     Int     // sequence along the route (0 = departure, N = final)
+  isActive  Boolean @default(true)
+
+  // Relations
+  routeId      String
+  route        Route         @relation(fields: [routeId], references: [id], onDelete: Cascade)
+  reservations Reservation[]
+
+  @@unique([routeId, order])
+  @@map("stops")
+}
+
+// ─── Vehicle ──────────────────────────────────────────────────────────────────
+
+model Vehicle {
+  id          String      @id @default(cuid())
+  plateNumber String      @unique
+  type        VehicleType
+  totalSeats  Int
+  isActive    Boolean     @default(true)
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  // Relations
+  trips Trip[]
+  vehicleUnavailability OperationalUnavailability[] @relation("VehicleUnavailability")
+
+  @@map("vehicles")
+}
+
+/// Şoför veya araç için müsait olmayan zaman aralığı (bakım, izin vb.)
+model OperationalUnavailability {
+  id        String   @id @default(cuid())
+  startAt   DateTime
+  endAt     DateTime
+  reason    String?
+  createdAt DateTime @default(now())
+
+  driverId  String?
+  driver    User?    @relation("DriverUnavailability", fields: [driverId], references: [id], onDelete: Cascade)
+  vehicleId String?
+  vehicle   Vehicle? @relation("VehicleUnavailability", fields: [vehicleId], references: [id], onDelete: Cascade)
+
+  @@index([driverId])
+  @@index([vehicleId])
+  @@index([startAt, endAt])
+  @@map("operational_unavailabilities")
+}
+
+// ─── Trip (Sefer) ─────────────────────────────────────────────────────────────
+
+model Trip {
+  id            String     @id @default(cuid())
+  departureTime DateTime
+  status        TripStatus @default(SCHEDULED)
+  price         Float
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  // Foreign Keys
+  routeId   String
+  vehicleId String
+  driverId  String
+
+  // Relations
+  route        Route         @relation(fields: [routeId], references: [id])
+  vehicle      Vehicle       @relation(fields: [vehicleId], references: [id])
+  driver       User          @relation("TripDriver", fields: [driverId], references: [id])
+  reservations Reservation[]
+  location     DriverLocation?
+  assignmentAudits TripAssignmentAudit[]
+
+  @@map("trips")
+}
+
+/// Sefer şoför / araç / kalkış atama değişiklik geçmişi
+model TripAssignmentAudit {
+  id                    String    @id @default(cuid())
+  tripId                String
+  trip                  Trip      @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  actorLabel            String    @default("admin-panel")
+  previousDriverId      String?
+  newDriverId           String?
+  previousVehicleId     String?
+  newVehicleId          String?
+  previousDepartureTime DateTime?
+  newDepartureTime      DateTime?
+  note                  String?
+  createdAt             DateTime  @default(now())
+
+  @@index([tripId, createdAt])
+  @@map("trip_assignment_audits")
+}
+
+// ─── Reservation (Rezervasyon) ────────────────────────────────────────────────
+
+model Reservation {
+  id          String            @id @default(cuid())
+  seatNumber  Int
+  status      ReservationStatus @default(PENDING)
+  qrCode      String?           @unique
+  totalPrice  Float
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+
+  // Foreign Keys
+  tripId        String
+  userId        String
+  pickupPointId String
+
+  // Relations
+  trip        Trip   @relation(fields: [tripId], references: [id])
+  passenger   User   @relation(fields: [userId], references: [id])
+  pickupPoint Stop   @relation(fields: [pickupPointId], references: [id])
+
+  // A passenger cannot book the same seat twice on the same trip
+  @@unique([tripId, seatNumber])
+  @@map("reservations")
+}
+
+// ─── Driver Live Location ─────────────────────────────────────────────────────
+// Upserted on each GPS ping — one row per active trip
+
+model DriverLocation {
+  id        String   @id @default(cuid())
+  latitude  Float
+  longitude Float
+  heading   Float    @default(0)
+  speed     Float    @default(0)
+  updatedAt DateTime @updatedAt
+
+  // Foreign Key (one-to-one with Trip while in progress)
+  tripId String @unique
+  trip   Trip   @relation(fields: [tripId], references: [id])
+
+  @@map("driver_locations")
+}
